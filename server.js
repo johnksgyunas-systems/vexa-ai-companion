@@ -50,7 +50,37 @@ async function planCalendarAction(client,model,message){const now=new Date().toI
 app.get("/",(_q,res)=>res.json({service:"VEXA AI Companion",status:"online",version:"3.7.2",voice:"shimmer",calendar:Boolean(googleTokens),telegram:Boolean(process.env.TELEGRAM_BOT_TOKEN),telegramGroups:getTelegramGroupRows().length,persistence:{file:stateFile,volumeRecommended:activeStateDir==="/data"}}));app.get("/health",(_q,res)=>res.json({ok:true,service:"VEXA",version:"3.7.2",voice:"shimmer",calendar:Boolean(googleTokens),telegram:Boolean(process.env.TELEGRAM_BOT_TOKEN),telegramGroups:getTelegramGroupRows().length,persistence:{active:true,stateDir:activeStateDir}}));
 app.get("/auth/google",(_q,res)=>{try{const c=makeOAuthClient();res.redirect(c.generateAuthUrl({access_type:"offline",prompt:"consent",scope:["https://www.googleapis.com/auth/calendar.events"]}));}catch(e){res.status(500).send("Google OAuth belum siap di server VEXA.");}});app.get("/auth/google/callback",async(req,res)=>{try{const code=req.query.code;if(!code)return res.status(400).send("Kode Google tidak ditemukan.");const c=makeOAuthClient(),{tokens}=await c.getToken(code);googleTokens={...googleTokens,...tokens};saveStateNow();res.send("Google Calendar terhubung. Silakan kembali ke VEXA.");}catch(e){console.error("Google auth callback error:",e);res.status(500).send("VEXA gagal menyelesaikan koneksi Google Calendar.");}});app.get("/api/calendar/status",(_q,res)=>res.json({ok:true,connected:Boolean(googleTokens),persistent:fs.existsSync(stateFile)}));
 app.get("/api/telegram/status",async(_q,res)=>{let info=null;try{if(process.env.TELEGRAM_BOT_TOKEN)try{info=await telegramApi("getWebhookInfo",{});}catch{}res.json({ok:true,configured:Boolean(process.env.TELEGRAM_BOT_TOKEN),webhook:telegramWebhookUrl,webhookInfo:info,groups:getTelegramGroupRows(),persistent:fs.existsSync(stateFile)});}catch{res.status(500).json({ok:false});}});app.get("/api/telegram/groups",(_q,res)=>res.json({ok:true,groups:getTelegramGroupRows()}));app.get("/api/telegram/recent",(_q,res)=>res.json({ok:true,reply:getRecentTelegramReply("telegram")}));app.post("/api/telegram/webhook",(req,res)=>{try{const m=req.body?.message||req.body?.edited_message||req.body?.channel_post||req.body?.edited_channel_post;if(m)rememberTelegramMessage(m);res.sendStatus(200);}catch{res.sendStatus(200);}});
-app.post("/api/chat",async(req,res)=>{try{const{message,history=[]}=req.body||{};if(!message||typeof message!=="string")return res.status(400).json({error:"Pesan wajib diisi."});const apiKey=process.env.OPENAI_API_KEY,model=process.env.OPENAI_MODEL;if(!apiKey||!model)return res.status(500).json({error:"Konfigurasi AI belum lengkap."});const client=new OpenAI({apiKey});const ctx=buildTelegramContextMessage(message,history),explicit=hasTelegramConversationContext(message,history)||/telegram|grup|marketing yunas|raya|project|keuangan|ksg/i.test(message);if(explicit)setChatTopic("telegram");const active=explicit||getChatTopic()==="telegram";
+
+function isMilaIntent(message){
+  return /\bmila\b/i.test(message)||(/rekap|ringkas|rangkum|laporan|kendala|progres|perkembangan|pekerjaan|tugas|monitor|pantau/i.test(message)&&/perusahaan|semua grup|seluruh grup|ksg|yunas|raya|grup telegram/i.test(message));
+}
+async function getMilaReply(req,message){
+  const {timingSafeEqual}=await import("node:crypto");
+  const owner=process.env.VEXA_OWNER_KEY||"";
+  const given=req.get("Authorization")||"";
+  const expected="Bearer "+owner;
+  if(owner.length<32||Buffer.byteLength(given)!==Buffer.byteLength(expected)||!timingSafeEqual(Buffer.from(given),Buffer.from(expected)))
+    return {status:401,reply:"Akses laporan MILA memerlukan autentikasi owner."};
+  const base=process.env.MILA_API_URL,key=process.env.MILA_API_KEY;
+  if(!base||!key)return {status:503,reply:"MILA belum terhubung ke server VEXA."};
+  const url=new URL("/v1/report",base);
+  if(url.protocol!=="https:"&&!(url.protocol==="http:"&&url.hostname.endsWith(".railway.internal")))
+    return {status:503,reply:"Alamat MILA tidak aman atau belum dikonfigurasi."};
+  const explicit=message.match(/\b\d{4}-\d{2}-\d{2}\b/);
+  if(explicit)url.searchParams.set("date",explicit[0]);
+  else if(/\bkemarin\b/i.test(message))url.searchParams.set("date",new Date(Date.now()+8*3600000-86400000).toISOString().slice(0,10));
+  const companies=[...new Set((message.match(/\b(?:ksg|yunas|raya)\b/gi)||[]).map(x=>x.toLowerCase()))];
+  if(companies.length===1)url.searchParams.set("company",companies[0]);
+  try{
+    const r=await fetch(url,{headers:{Authorization:"Bearer "+key},signal:AbortSignal.timeout(15000),redirect:"error"});
+    if(!r.ok)return {status:503,reply:"Laporan MILA belum dapat diambil. Periksa status dan konfigurasi server."};
+    const data=await r.json();
+    if(typeof data.report!=="string")return {status:503,reply:"Format laporan MILA tidak valid."};
+    return {status:200,reply:data.report};
+  }catch{return {status:503,reply:"Server MILA belum dapat dihubungi."};}
+}
+
+app.post("/api/chat",async(req,res)=>{try{const{message,history=[]}=req.body||{};if(!message||typeof message!=="string")return res.status(400).json({error:"Pesan wajib diisi."});if(isMilaIntent(message)){const result=await getMilaReply(req,message);return res.status(result.status).json({ok:result.status===200,reply:result.reply,tool:"mila_report"});}const apiKey=process.env.OPENAI_API_KEY,model=process.env.OPENAI_MODEL;if(!apiKey||!model)return res.status(500).json({error:"Konfigurasi AI belum lengkap."});const client=new OpenAI({apiKey});const ctx=buildTelegramContextMessage(message,history),explicit=hasTelegramConversationContext(message,history)||/telegram|grup|marketing yunas|raya|project|keuangan|ksg/i.test(message);if(explicit)setChatTopic("telegram");const active=explicit||getChatTopic()==="telegram";
 if(isTelegramGroupListIntent(message)||(active&&isTelegramFollowUp(message)&&/(periksa|cek|berapa|yang mana|mana saja)/i.test(message)))return res.json({ok:true,reply:formatTelegramGroupsReply(),model,tool:"telegram_groups"});if(isTelegramRecentIntent(message)||(active&&isTelegramFollowUp(message)&&/(apa isinya|baca|lihat)/i.test(message)))return res.json({ok:true,reply:getRecentTelegramReply(ctx),model,tool:"telegram_recent"});if(isTelegramAnalysisIntent(message)||(active&&isTelegramFollowUp(message)&&/(rangkum|analisa|monitor|prioritas|tugas|tindak lanjut)/i.test(message))){try{const r=await analyzeTelegramGroups(client,model,ctx);return res.json({ok:true,reply:r.reply,model,tool:"telegram_executive_monitor"});}catch(e){console.error(e);return res.json({ok:true,reply:"Bang John, analisis Telegram belum berhasil.",model,tool:"telegram_executive_monitor"});}}
 if(isTelegramSendIntent(message)){try{setChatTopic("telegram");const tg=await handleTelegramCommand(client,model,message,history);if(tg?.handled)return res.json({ok:true,reply:tg.reply,model,tool:"telegram"});}catch(e){console.error("VEXA Telegram command error:",e);return res.json({ok:true,reply:"Bang John, pesan Telegram belum berhasil dikirim.",model,tool:"telegram"});}}
 if(/kalender|calendar|jadwal|meeting|rapat|agenda/i.test(message)){try{const cal=await handleCalendarCommand(client,model,message);if(cal?.handled)return res.json({ok:true,reply:cal.reply,model,tool:"google_calendar"});}catch(e){return res.json({ok:true,reply:"Bang John, perintah Calendar belum berhasil diproses.",model,tool:"google_calendar"});}}
